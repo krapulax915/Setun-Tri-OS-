@@ -63,6 +63,9 @@ class TernUI:
         self.conbuf = ConsoleBuffer()
 
         self.fb = machine._dev_fb
+        self.mouse = machine._dev_mouse
+        self.mouse.ui_present = 1        # init starts the desktop thread
+        self.fb_scale = fb_scale
         self.fb_w = self.fb.width * fb_scale
         self.fb_h = self.fb.height * fb_scale
         self.bar_h = 22
@@ -155,6 +158,23 @@ class TernUI:
                     self.steps_per_frame = max(STEPS_MIN, self.steps_per_frame // 2)
                 else:
                     self.feed_key(event.key, event.unicode)
+            elif event.type == pygame.MOUSEMOTION:
+                self.mouse_to_mmio(event.pos[0], event.pos[1])
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                self.mouse_to_mmio(event.pos[0], event.pos[1])
+                self.mouse.mb = 1
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.mouse_to_mmio(event.pos[0], event.pos[1])
+                self.mouse.mb = 0
+
+    def mouse_to_mmio(self, win_x, win_y):
+        """Window coords -> framebuffer coords -> mouse MMIO (kernel reads)."""
+        fx = (win_x) // self.fb_scale
+        fy = (win_y - self.bar_h) // self.fb_scale
+        fx = max(0, min(self.fb.width - 1, fx))
+        fy = max(0, min(self.fb.height - 1, fy))
+        self.mouse.mx = fx
+        self.mouse.my = fy
 
     def run(self, max_frames=100000):
         while self.running and max_frames > 0:

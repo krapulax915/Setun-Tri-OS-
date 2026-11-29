@@ -23,6 +23,15 @@
       `python tools/mk.py profile WORKLOAD=w_ipc` (5 workloads), TLB micro-benchmark (sequential/hot/stride), rle3/huff3 ratio report.
 - [x] **M10 (optional) Tern language & HW port notes.** Small C-like compiler to TriASM (`tools/tern.py`); demo server program compiled
       from Tern (`user/hello_tern.tn`); `docs/HW_PORT.md` written (MMIO map, trap semantics, timing assumptions).
+- [x] **M11 (optional) Interactive graphical UI.** RAM-backed framebuffer (FB_RAM = frame 1420, 320x200, 1 tryte/pixel — host display
+      and guest share one bus, one truth); kernel boot pattern; `python tools/mk.py ui` opens an SDL2 window (fb pane + typable UART
+      console; keyboard -> UART RX, +/- tunes the step budget). *Accept:* host/guest memory sharing test, console window logic,
+      UI boot path. — test_m11.py 5 tests (D-053).
+- [x] **M12 Mouse device + window-manager basics.** Mouse device on the MMIO map (MX/MY/MB/UI_PRESENT +150..159, IRQ 16); kernel fb
+      primitives fb_fill_rect / fb_blit (syscalls 23/24, args parked in FBWORK); NTW window table, wm_compose (two-pass, focused
+      window composed last), desktop thread wm_main: click-to-focus hit-test, drag with screen clamp, recompose on change. *Accept:*
+      desktop composes 3 demo windows, a click moves the focus, click+hold+move drags a window (clamped), headless boot stays
+      deterministic. — test_m12.py 4 tests (D-054; quantum re-arm moved to ss_restore — D-033 amendment).
 
 ## Global test policy
 Unit + property tests for all libs; golden-trace tests for the emulator; kernel tests run inside TVM; CI target `make test` < 5 minutes.

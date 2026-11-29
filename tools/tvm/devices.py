@@ -29,6 +29,10 @@ FB_FORMAT = 45
 FB_PALETTE = 48
 FB_CTRL = 144
 FB_FRAME = 147
+MOUSE_X = 150
+MOUSE_Y = 153
+MOUSE_B = 156
+MOUSE_PRE = 159
 
 STAT_IDLE, STAT_BUSY, STAT_ERR = 0, 1, -1
 
@@ -38,6 +42,7 @@ IRQ_BLK = 10 + 2
 IRQ_RNG = 10 + 3
 IRQ_PROF = 10 + 4
 IRQ_FB = 10 + 5
+IRQ_MOUSE = 10 + 6
 
 
 class Device:
@@ -295,3 +300,38 @@ class Framebuffer(Device):
     def to_trytes(self) -> list:
         # For disk serialization (not typically needed for framebuffer)
         return [0]
+
+
+class Mouse(Device):
+    """Mouse device (M12): the host graphical UI writes position/buttons; the
+    kernel's desktop thread polls them. UI_PRESENT tells init whether the
+    graphical UI is attached (drives the desktop-thread handoff)."""
+    name = "mouse"
+
+    def __init__(self, machine):
+        super().__init__(machine)
+        self.mx = 0
+        self.my = 0
+        self.mb = 0                      # bit 0 = left button
+        self.ui_present = 0
+
+    def read_word(self, off):
+        if off == MOUSE_X:
+            return self.mx
+        if off == MOUSE_Y:
+            return self.my
+        if off == MOUSE_B:
+            return self.mb
+        if off == MOUSE_PRE:
+            return self.ui_present
+        return 0
+
+    def write_word(self, off, v):
+        if off == MOUSE_X:
+            self.mx = v
+        elif off == MOUSE_Y:
+            self.my = v
+        elif off == MOUSE_B:
+            self.mb = v
+        elif off == MOUSE_PRE:
+            self.ui_present = v

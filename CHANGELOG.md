@@ -2,6 +2,49 @@
 
 All notable changes per milestone. Format: `M<n>: summary` (see GLM_MASTER_PROMPT rule 7).
 
+## M12 — 2026-11-28 — Mouse device + window-manager basics (D-054)
+- `tools/tvm/devices.py`: Mouse device (MX/MY/MB MMIO registers at +150..156,
+  UI_PRESENT flag at +159, IRQ_MOUSE = 16) — the host graphical UI writes it,
+  the kernel desktop thread polls it.
+- `kernel/wm.asm` (new, included from kernel.asm): framebuffer primitives
+  `fb_fill_rect` / `fb_blit` (leaf loops over the RAM-backed FB, register
+  contracts documented; fb_blit re-reads the column count from [R8] — callers
+  park it in a slot and set R8; exposed as syscalls 23/24 with args parked in
+  FBWORK), window manager basics: NTW (4 windows x x/y/visible/focus/rsvd),
+  `wm_compose` (clear -> dark title bar + lit top/bottom rows, focused window
+  solid mid rows and composed LAST = on top, content = fb_blit from per-window
+  buffers WBUF0..3 at frames 1508..1535), `wm_main` desktop thread: polls the
+  mouse, click-to-focus (hit-test top-down), drag moves the focused window
+  (clamped to the screen), recompose on change.
+- `kernel/kernel.asm` scheduler fix: `QUANTUM` raised 500 -> 5000. At 500 the
+  timer-slice was shorter than the worst-case scheduler round (requeue +
+  schedule_switch ~200 steps per runnable thread): with 3 runnable threads
+  the 690-step rotation consumed the whole slice, the expiry always landed
+  exactly on the compute-bound desktop thread's RETI, and it was rescheduled
+  with a pending timer — 0 instructions executed forever, the compose never
+  finished. Found by pairing tid-5 timer traps with RETI register snapshots
+  (loop registers frozen at the same position, trap interval a constant 690
+  steps, 100% of steps in scheduler code). The first fix attempt (re-arming
+  per switch in ss_restore) broke the M4/M5 self-tests: rapid voluntary
+  yields reset the slice forever, so the timer never expired and the
+  timer-preemption test hung — arming stays at trap entry (D-033).
+- `kernel/kernel.asm` EPT layout: WM_DRAG/WM_CHG moved to EPT+390/+393 (they
+  sat inside the FBWORK syscall-arg area +369..387 — a future sys_fbrect
+  call would have clobbered the window manager), new WM_W blit-width park
+  slot at EPT+396.
+- `kernel/kernel.asm` ABI: fb syscalls renumbered 19/20 -> 23/24 — 19/20
+  belong to the M8 EXEC/PS ABI (the shell's `exec` command issues TRAP 19;
+  the M12 draft had silently shadowed it, leaving a dead 19->sys_exec
+  dispatch entry).
+- `boot/boot.asm`: KBUF/NLBA widened to 32 blocks — the kernel TXE outgrew the
+  27-block window (M12 code pushed it to 28; the old bounds PAGEFAULT'd at
+  RAM top, tval = 3^14).
+- `tests/test_m12.py`: 4 tests — desktop composes 3 demo windows (title bars
+  at expected positions), click moves the focus (title turns solid), drag
+  moves the window (NTW x/y updated, clamped at 224), headless boot stays
+  deterministic. Compose waits on the framebuffer state, not a step budget.
+- D-054 recorded.
+
 ## M11 — 2026-11-27 — Interactive graphical UI (D-053)
 - `tools/tvm/ui.py` + `python tools/mk.py ui`: SDL2 window — framebuffer pane
   (top) + live UART console pane (bottom, typable). Keyboard -> UART RX

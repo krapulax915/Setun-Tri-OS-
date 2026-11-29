@@ -34,7 +34,7 @@
     .equ KSAVE,      KDATA+9842+27      ; 11 words
     .equ PNUMBUF,    KSAVE+33           ; 12 trytes
     .equ NODES,      PNUMBUF+12         ; 6132 words (self-test array)
-    .equ RES_END,    1508               ; frames [0, 1508) reserved: static data
+    .equ RES_END,    1537               ; frames [0, 1537) reserved: static data
                                         ; (TCBs, queues, idle stack, M4T, CTAB,
                                         ; EPT, fs buffers, M8 namespace area).
                                         ; frames 1415/1416 are the fs free-list
@@ -42,13 +42,18 @@
                                         ; the M8 name table + file buffer.
                                         ; D-043: fs frames must sit below
                                         ; RES_END or thread stacks corrupt them
-    .equ BB2,       1415 * 729          ; 729-tryte free-list IO buffer (keeps
+    .equ BB2,       1536 * 729          ; 729-tryte free-list IO buffer (keeps
                                         ; BBUF intact while dir_upd stages a clone)
     .equ BBUF,      1416 * 729          ; 729-tryte block buffer (TriFS)
     .equ FB_RAM,    1420 * 729          ; framebuffer: 320x200, 1 tryte/pixel
     .equ FB_H,      200                 ; (frames 1420..1507, 88 frames)
     .equ FB_W,      320
     .equ FB_ROW,    320                 ; trytes per row
+    .equ WBUF0,     1508 * 729          ; WM window content buffers (M12):
+    .equ WBUF_STR,  7 * 729             ; 96x48 = 4608 trytes each, 7 frames
+    .equ WIN_W,     96                  ; window size incl. 8-tryte title bar
+    .equ WIN_H,     56
+    .equ WIN_TB,    8
     .equ FS_BASE,   28                  ; TriFS superblock block (D-042)
     .equ SB_FREE,   9                   ; superblock word offsets: free head
     .equ SB_ROOT,   12                  ; COW dir-chain root
@@ -69,7 +74,7 @@
     .equ STK_LO,     6446
     .equ STK_HI,     6448
     .equ KSTACK,     4700001
-    .equ FREE_FRAMES, 5050              ; 6561 - 1508(reserved) - 3(stack)
+    .equ FREE_FRAMES, 5021              ; 6561 - 1537(reserved) - 3(stack)
     .equ FREE_TEST,   240               ; boot self-test allocation count
 
 ; ---- scheduler constants (D-033/D-034) ---------------------------------------
@@ -141,6 +146,33 @@
     .equ SNAP_TEST, EPT + 273           ; init snapshot-demo parking slot
     .equ SNAP_ARMED, EPT + 276          ; != 0: dir_upd leaks the old chain
                                         ; (the saved tree shares its blocks)
+    .equ NTW,       EPT + 279           ; window table: 4 x (x, y, visible,
+                                        ; focus, rsvd) = 4 x 5 words
+    .equ WM_FOCUS,  EPT + 339
+    .equ WM_I,      EPT + 342
+    .equ WM_PASS,   EPT + 345
+    .equ WM_PMB,    EPT + 348           ; prev mouse buttons
+    .equ WM_PMX,    EPT + 351           ; prev mouse x/y
+    .equ WM_PMY,    EPT + 354
+    .equ WM_DMX,    EPT + 357           ; drag origin (mouse)
+    .equ WM_DMY,    EPT + 360
+    .equ WM_DWX,    EPT + 363           ; drag origin (window x/y)
+    .equ WM_DWY,    EPT + 366
+    .equ FBWORK,    EPT + 369           ; fb syscall args: base, x, y, w, h,
+                                        ; color (6 words, 18 trytes)
+    .equ MOUSE_X,   MMIO + 150          ; mouse device (host feeds, M12)
+    .equ MOUSE_Y,   MMIO + 153
+    .equ MOUSE_B,   MMIO + 156          ; buttons bit 0 = left
+    .equ MOUSE_PRE, MMIO + 159          ; host graphical UI present flag
+                                        ; (WM_DRAG/WM_CHG/WM_W live PAST the
+                                        ; FBWORK arg area: slots +372..+384 are
+                                        ; sys_fbrect's x/y/w/h/color — parking
+                                        ; WM state there would let syscall 23
+                                        ; clobber the window manager)
+    .equ WM_DRAG,   EPT + 390           ; 1 while a drag is in progress
+    .equ WM_CHG,    EPT + 393           ; recompose-needed flag (desktop)
+    .equ WM_W,      EPT + 396           ; blit width park slot (fb_blit [R8])
+                                        ; M12: window manager + mouse
                                         ; loop and every op handler, so the cap
                                         ; is re-read from here before each IPC
 
@@ -406,12 +438,15 @@ th_nosave:
     call putc
     JMP th_resume
 th_timer:
-    CSRR R1, TIME                    ; re-arm the level timer (D-033)
-    const R2, QUANTUM
-    ADD R1, R1, R2
-    CSRW TIMER_CMP, R1
-    call sched_requeue_cur           ; current back to its class queue
-    call schedule_switch             ; never returns
+    CSRR R1, TIME                    ; re-arm the level timer (D-033). QUANTUM
+    const R2, QUANTUM                ; must exceed the worst-case scheduler
+    ADD R1, R1, R2                   ; round (requeue + switch ~200 steps per
+    CSRW TIMER_CMP, R1               ; runnable thread): at 500 the round of 3
+    call sched_requeue_cur           ; runnable threads (690 steps) consumed
+    call schedule_switch             ; the whole slice and the expiry landed
+                                     ; exactly on the compute-bound thread's
+                                     ; RETI — it ran 0 instructions forever
+                                     ; (M12 compose stall; QUANTUM is 5000 now)
 th_sys:
     LEA R1, R8, 21                   ; syscall num was in the interrupted R1
     LDW R1, R1
@@ -459,6 +494,10 @@ th_sys:
     BRZ R5, sys_tstat
     CMPI3 R5, R1, 22
     BRZ R5, sys_kill
+    CMPI3 R5, R1, 23
+    BRZ R5, sys_fbrect
+    CMPI3 R5, R1, 24
+    BRZ R5, sys_fbblit
     const R1, str_badcall
     call puts
     JMP th_resume
@@ -1018,6 +1057,38 @@ sys_getchar:                         ; num 18: -> R1 = char tryte, 0 = none.
 sg_yield:
     call sched_requeue_cur
     call schedule_switch             ; never returns
+
+sys_fbrect:                         ; num 23: args in FBWORK (base,x,y,w,h,color)
+    const R1, FBWORK
+    LDW R1, R1
+    const R2, FBWORK + 3
+    LDW R2, R2
+    const R3, FBWORK + 6
+    LDW R3, R3
+    const R4, FBWORK + 9
+    LDW R4, R4
+    const R5, FBWORK + 12
+    LDW R5, R5
+    const R6, FBWORK + 15
+    LDW R6, R6
+    call fb_fill_rect
+    JMP th_resume
+sys_fbblit:                         ; num 24: args in FBWORK (src,dst,x,y,w,h)
+    const R1, FBWORK
+    LDW R1, R1
+    const R2, FBWORK + 3
+    LDW R2, R2
+    const R3, FBWORK + 6
+    LDW R3, R3
+    const R4, FBWORK + 9
+    LDW R4, R4
+    const R5, FBWORK + 12
+    LDW R5, R5
+    const R6, FBWORK + 15
+    LDW R6, R6
+    const R8, FBWORK + 12           ; fb_blit re-reads the column count from
+    call fb_blit                    ; [R8] on every row (see wm.asm contract)
+    JMP th_resume
 
 ; ---- M8 syscalls (19..22): loader + process introspection --------------------
 
@@ -2319,6 +2390,9 @@ ss_restore:                          ; R1 = &TCB[next]
     ; No CSRW PSW here: IRQs stay disabled until RETI, which restores the
     ; PSW snapshot (= a running thread's interrupts-on state, D-033/D-034).
     ; The TCB reload guards against a stale EPC from an earlier nested trap.
+    ; NOTE (M12): the quantum is re-armed at trap entry (th_timer), NOT here —
+    ; arming per switch would let a rapid-yield storm (M5 workers yield every
+    ; ~30 steps) reset the slice forever, and the timer never expires.
     LEA R2, R1, 6
     LDW R2, R2                       ; saved EPC
     CSRW EPC, R2                     ; R2 dead (reloaded below)
@@ -5556,11 +5630,22 @@ m7_fsck:
     call putc
     JMP m5_done2
 
-m5_done2:                            ; init: ready. Console input waiting ->
-                                     ; hand the system to the shell; headless
-                                     ; boot -> clean power-off.
+m5_done2:                            ; init: ready. The graphical UI (MOUSE_PRE
+                                     ; set by the host) also gets the desktop
+                                     ; thread; console input -> shell handoff;
+                                     ; headless boot -> clean power-off.
     const R1, str_ready
     call puts
+    const R2, MOUSE_PRE
+    LDW R3, R2                       ; host graphical UI present?
+    CMPI3 R5, R3, 0
+    BRZ R5, m5_noui
+    const R2, wm_main
+    LDI R3, 1                        ; class = realtime (+1) — desktop must
+    LDI R4, 0                        ; arg         outrun shell/normal workers,
+    LDI R1, 3                        ;             else the compute-bound
+    TRAP 0                           ; THREAD_CREATE(wm_main desktop thread)
+m5_noui:
     const R2, UART_STAT
     LDT R3, R2                       ; nonzero = input pending
     BRZ R3, m6_off
@@ -5830,6 +5915,8 @@ wd_ret:
 
 ; ------------------------------------------------------------------------------
 ; strings and data
+.include "kernel/wm.asm"
+
 ; ------------------------------------------------------------------------------
     .org STRBASE
 str_banner:      .asciz "Setun Tri OS v0.1 (Triad kernel) booting\nHello, ternary world!\n"

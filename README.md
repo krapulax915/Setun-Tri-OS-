@@ -61,6 +61,7 @@ tesztkészlettel. A jelenlegi állapot:
 | M9 | Profiler + `rle3`/`huff3` compression | ✅ |
 | M10 | Tern language compiler + `HW_PORT.md` | ✅ |
 | M11 | Interactive graphical UI (framebuffer + typable console, `mk.py ui`) | ✅ |
+| M12 | Mouse device + window-manager basics (click-to-focus, drag, fb primitives, kernel desktop thread) | ✅ |
 
 ## Highlights so far / Eddigi eredmények
 

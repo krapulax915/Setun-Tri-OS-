@@ -12,8 +12,9 @@
     .equ BLK_CMD,   MMIO+18
     .equ BLK_STAT,  MMIO+21
 
-    .equ KBUF,      4763286         ; 27*729 trytes below RAM top (3^14)
-    .equ NLBA,      28              ; read blocks 1..27
+    .equ KBUF,      4759641         ; 32*729 trytes below RAM top (3^14)
+                                     ; (the kernel TXE outgrew 27 blocks in M12)
+    .equ NLBA,      32              ; read blocks 1..31 (kernel TXE = 28)
 
     .org 6561
 

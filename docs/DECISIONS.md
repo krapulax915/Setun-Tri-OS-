@@ -609,3 +609,42 @@ it as the interactive front end.
 **Console pane:** the decoded UART stream is split into lines; the trailing empty
 piece is the prompt line; +/- restart the stream diff so repaints only happen on
 change.
+
+## D-054 — 2026-11-28 — M12: mouse device + window-manager basics
+**Choice:** a mouse device joins the MMIO map (MX +150, MY +153, MB +156, UI_PRESENT
++159; IRQ 16) — the host graphical UI writes it, the kernel's desktop thread polls
+it. Window-manager basics: NTW (4 windows x 5 words: x, y, visible, focus, rsvd),
+wm_compose (clear -> per-window dark title bar + lit top/bottom rows, focused
+window gets solid mid rows and is composed LAST = on top; content = fb_blit from a
+per-window buffer WBUF0..3 at frames 1508..1535, 96x48 each), wm_main desktop
+thread (kernel mode, created by init only when UI_PRESENT is set): hit-test
+top-down on click, focus flip, drag = focused window follows the mouse clamped to
+the screen, recompose on change. Kernel fb primitives: fb_fill_rect /
+fb_blit (leaf loops over the RAM-backed framebuffer, contracts in wm.asm), exposed
+as syscalls 23/24 with args parked in FBWORK.
+**Boot coupling:** init probes UI_PRESENT at ready-time — the desktop thread and
+the shell coexist when the graphical UI is attached; headless boots stay
+deterministic (no desktop, clean power-off).
+**Why:** the framebuffer panel of the M11 UI had no interactive content; the mouse
+device + WM give the OS a real desktop the host can drive, and the fb primitives
+are the drawing API every future window/gadget builds on.
+**Found-by:** the first compose test failed because the desktop thread starts at
+ready-time — tests must wait for the ready marker (the M7 fs workload runs BEFORE
+the desktop exists); and the kernel TXE outgrew the boot loader's 27-block window
+(boot.asm KBUF/NLBA widened to 32).
+**Bring-up fixes (same milestone):** (1) QUANTUM 500 -> 5000 (D-033 stays as
+is — arming at trap entry): at 500 the timer slice was shorter than the
+scheduler round (~200 steps per runnable thread), so with 3 runnable threads
+the expiry always landed on the compute-bound desktop thread's RETI and it
+ran 0 instructions forever (timer traps paired with RETI snapshots showed its
+loop registers frozen, interval a constant 690 steps). A first attempt
+re-armed per switch in ss_restore — that broke the M4/M5 self-tests (rapid
+voluntary yields reset the slice forever, the timer never expired) and was
+backed out. (2) fb_blit re-reads its column count from [R8] each row — every
+caller must park the width in a slot and set R8 (wm_compose uses the new
+WM_W slot, sys_fbblit uses FBWORK+12); the M12 draft read a garbage count off
+the desktop thread's stack pointer. (3) WM_DRAG/WM_CHG moved to EPT+390/+393:
+they sat inside the FBWORK syscall-arg area (+369..387), so syscall 23 would
+have clobbered the window manager. (4) fb syscalls renumbered 19/20 -> 23/24:
+19/20 are the M8 EXEC/PS ABI (the shell's exec command issues TRAP 19); the
+M12 draft had shadowed it, leaving the 19->sys_exec dispatch dead.
