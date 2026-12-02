@@ -64,6 +64,11 @@ fbl_done:
 ; unfocused = outline rows only. Included from kernel.asm.
 
 wm_compose:
+    ; IRQs off for the whole compose (M12): a timer preemption mid-frame
+    ; left the framebuffer half-painted (torn desktop). PSW = mode + 3*irq
+    ; with mode=1 (kernel), irq=-1 -> -2. Re-enabled at wc_done.
+    LDI R1, -2
+    CSRW PSW, R1
     const R1, FB_RAM
     LDI R2, 0
     LDI R3, 0
@@ -200,6 +205,9 @@ wc_passdone:
     STW R1, R2
     JMP wc_pass
 wc_done:
+    ; re-enable IRQs: mode=1, irq=+1 -> PSW = 1 + 3*1 = 4
+    LDI R1, 4
+    CSRW PSW, R1
     ret
 
 wm_paint_demo:                       ; 3 demo contents: halves / vertical / diagonal

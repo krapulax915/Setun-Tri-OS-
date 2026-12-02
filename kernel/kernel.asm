@@ -78,7 +78,16 @@
     .equ FREE_TEST,   240               ; boot self-test allocation count
 
 ; ---- scheduler constants (D-033/D-034) ---------------------------------------
-    .equ QUANTUM,   500                 ; timer cycles per scheduling slice
+    .equ QUANTUM,   5000                ; timer cycles per scheduling slice.
+                                        ; MUST exceed the worst-case scheduler
+                                        ; round (~200 steps per runnable
+                                        ; thread): at 500 the M12 round of 5
+                                        ; runnable threads exceeded the slice,
+                                        ; the expiry landed exactly on the
+                                        ; compute-bound thread's RETI and the
+                                        ; requeued thread never ran again
+                                        ; (ready-but-unqueued -> boot stall
+                                        ; before the fs workload)
     .equ NT,        27                  ; thread slots (tid 0 = idle, 1 = main)
     ; TCB layout: 12 words (36 trytes) per slot
     .equ T_NEXT,    0                   ; ready-queue / free-list / wait-queue link
@@ -430,6 +439,8 @@ th_nosave:
     CSRR R1, CAUSE
     CMPI3 R5, R1, 12
     BRZ R5, th_resume
+    CMPI3 R5, R1, 11
+    BRZ R5, th_resume          ; IRQ_UART = 11 (polling via GETCHAR syscall)
     const R1, str_irq
     call puts
     CSRR R1, CAUSE

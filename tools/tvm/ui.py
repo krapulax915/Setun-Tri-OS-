@@ -146,18 +146,21 @@ class TernUI:
         return alive
 
     def handle_events(self):
-        for event in pygame.event.get():
+        events = pygame.event.get()
+        for event in events:
             if event.type == pygame.QUIT:
                 self.running = False
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
+                key = event.key
+                unicode_char = event.unicode
+                if key == pygame.K_ESCAPE:
                     self.running = False
-                elif event.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
+                elif key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
                     self.steps_per_frame = min(STEPS_MAX, self.steps_per_frame * 2)
-                elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                elif key in (pygame.K_MINUS, pygame.K_KP_MINUS):
                     self.steps_per_frame = max(STEPS_MIN, self.steps_per_frame // 2)
                 else:
-                    self.feed_key(event.key, event.unicode)
+                    self.feed_key(key, unicode_char)
             elif event.type == pygame.MOUSEMOTION:
                 self.mouse_to_mmio(event.pos[0], event.pos[1])
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -199,6 +202,7 @@ def boot_for_ui():
     import trild
     import trimkfs
     import pack as packmod
+    from tvm.machine import Machine
     REPO = os.path.dirname(TOOLS)
     boot = triasm.assemble_file(os.path.join(REPO, "boot", "boot.asm"))
     kernel = triasm.assemble_file(os.path.join(REPO, "kernel", "kernel.asm"))

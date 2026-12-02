@@ -70,7 +70,7 @@ class TestWindowManager(unittest.TestCase):
                   max_steps=120_000_000)
         fb = m._dev_fb
         run_until(m, lambda: fb.get_pixel(8, 24) == 1 and fb.get_pixel(215, 133) == 1,
-                  max_steps=12_000_000)
+                  max_steps=50_000_000)
         return m
 
     def test_desktop_composes_three_windows(self):
