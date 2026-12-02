@@ -78,16 +78,11 @@
     .equ FREE_TEST,   240               ; boot self-test allocation count
 
 ; ---- scheduler constants (D-033/D-034) ---------------------------------------
-    .equ QUANTUM,   5000                ; timer cycles per scheduling slice.
-                                        ; MUST exceed the worst-case scheduler
-                                        ; round (~200 steps per runnable
-                                        ; thread): at 500 the M12 round of 5
-                                        ; runnable threads exceeded the slice,
-                                        ; the expiry landed exactly on the
-                                        ; compute-bound thread's RETI and the
-                                        ; requeued thread never ran again
-                                        ; (ready-but-unqueued -> boot stall
-                                        ; before the fs workload)
+    .equ QUANTUM,   500                 ; timer cycles per scheduling slice
+                                        ; (5000 was tried for the M12 UI stall:
+                                        ; it does NOT fix it and breaks the M4
+                                        ; scheduler demo mid-p2 — never commit
+                                        ; a quantum change without the suite)
     .equ NT,        27                  ; thread slots (tid 0 = idle, 1 = main)
     ; TCB layout: 12 words (36 trytes) per slot
     .equ T_NEXT,    0                   ; ready-queue / free-list / wait-queue link
@@ -454,10 +449,10 @@ th_timer:
     ADD R1, R1, R2                   ; round (requeue + switch ~200 steps per
     CSRW TIMER_CMP, R1               ; runnable thread): at 500 the round of 3
     call sched_requeue_cur           ; runnable threads (690 steps) consumed
-    call schedule_switch             ; the whole slice and the expiry landed
-                                     ; exactly on the compute-bound thread's
-                                     ; RETI — it ran 0 instructions forever
-                                     ; (M12 compose stall; QUANTUM is 5000 now)
+    call schedule_switch             ; (the M12 UI-mode boot stall is NOT a
+                                     ; quantum problem: QUANTUM=5000 breaks
+                                     ; the M4 scheduler demo mid-p2 — root
+                                     ; cause is in the UI-present path)
 th_sys:
     LEA R1, R8, 21                   ; syscall num was in the interrupted R1
     LDW R1, R1
