@@ -175,7 +175,11 @@
                                         ; clobber the window manager)
     .equ WM_DRAG,   EPT + 390           ; 1 while a drag is in progress
     .equ WM_CHG,    EPT + 393           ; recompose-needed flag (desktop)
-    .equ WM_W,      EPT + 396           ; blit width park slot (fb_blit [R8])
+    .equ WM_W,      EPT + 396           ; (unused since the M12-fix: fb_blit
+                                        ; parks its width on the real stack
+                                        ; now; the old scheme rewired R8 here,
+                                        ; which parked trap frames on top of
+                                        ; the WM statics)
                                         ; M12: window manager + mouse
                                         ; loop and every op handler, so the cap
                                         ; is re-read from here before each IPC
@@ -1061,6 +1065,13 @@ sys_getchar:                         ; num 18: -> R1 = char tryte, 0 = none.
     STW R5, R3                       ; result R1 = char
     JMP th_resume
 sg_yield:
+    LEA R5, R8, 21
+    LDI R3, 0
+    STW R5, R3                       ; result R1 = 0 (D-056): the RETI restores
+                                     ; R1 from this frame slot — without the
+                                     ; write the shell reads back its own
+                                     ; syscall number (18) as a keystroke and
+                                     ; echoes \x12 forever at slice rate
     call sched_requeue_cur
     call schedule_switch             ; never returns
 
@@ -2396,9 +2407,14 @@ ss_restore:                          ; R1 = &TCB[next]
     ; No CSRW PSW here: IRQs stay disabled until RETI, which restores the
     ; PSW snapshot (= a running thread's interrupts-on state, D-033/D-034).
     ; The TCB reload guards against a stale EPC from an earlier nested trap.
-    ; NOTE (M12): the quantum is re-armed at trap entry (th_timer), NOT here —
-    ; arming per switch would let a rapid-yield storm (M5 workers yield every
-    ; ~30 steps) reset the slice forever, and the timer never expires.
+    ; D-056: the quantum deadline is NOT re-armed at dispatch. Two variants
+    ; were measured and both break the M4 self-test (its phase-2 wake/block
+    ; expectations are calibrated to the trap-time arming): unconditional
+    ; per-dispatch re-arm stalls the demo mid-p2, and the crossed-only
+    ; variant hangs it right after 'P'. The dispatch-into-crossed-deadline
+    ; freeze is instead avoided STRUCTURALLY: no more than two instant-yield
+    ; threads may share a class queue (see m6_park — main parks by blocking,
+    ; not by yielding), so the switch overhead can never exceed the quantum.
     LEA R2, R1, 6
     LDW R2, R2                       ; saved EPC
     CSRW EPC, R2                     ; R2 dead (reloaded below)
@@ -5647,14 +5663,32 @@ m5_done2:                            ; init: ready. The graphical UI (MOUSE_PRE
     CMPI3 R5, R3, 0
     BRZ R5, m5_noui
     const R2, wm_main
-    LDI R3, 1                        ; class = realtime (+1) — desktop must
-    LDI R4, 0                        ; arg         outrun shell/normal workers,
-    LDI R1, 3                        ;             else the compute-bound
-    TRAP 0                           ; THREAD_CREATE(wm_main desktop thread)
+    LDI R3, 0                        ; class = NORMAL. A realtime desktop
+    LDI R4, 0                        ; thread was tried first, but wm_main
+    LDI R1, 3                        ; never blocks (mouse poll + continuous
+    TRAP 0                           ; recompose), and a RUNNABLE realtime
+                                     ; thread starves every lower class by
+                                     ; design (D-034): main could never run
+                                     ; the M8 staging phase and the shell
+                                     ; never started — UI-mode boot froze
+                                     ; right after the ready banner. Normal
+                                     ; class gives compose a fair slice per
+                                     ; quantum round.
 m5_noui:
+    const R2, MOUSE_PRE
+    LDW R6, R2
+    BRNZ R6, m6_stage                 ; UI session: the shell starts
+                                     ; REGARDLESS of pending input (D-056)
+                                     ; — a graphical session must stay alive
+                                     ; for late keystrokes, and GETCHAR
+                                     ; yield-polls when the input is empty.
+                                     ; The old input-pending gate powered a
+                                     ; UI boot off (or halt-ed it) before the
+                                     ; desktop thread could compose once.
     const R2, UART_STAT
     LDT R3, R2                       ; nonzero = input pending
     BRZ R3, m6_off
+m6_stage:
     ; ---- M8 phase: stage the hello program into TriFS when a shell session
     ; starts on a usable fs. Headless boots (all regression tests) and small
     ; disks skip it, so existing tests never see slot 1000. D-046.
@@ -5670,9 +5704,25 @@ m6_shell:
     LDI R1, 3                        ; THREAD_CREATE(shell)
     TRAP 0
 m6_park:
-    LDI R1, 1                        ; YIELD forever: the shell runs the system
+    ; Park by BLOCKING, not yielding (D-056): with three runnable threads of
+    ; which two yield instantly (this thread + the GETCHAR-polling shell),
+    ; the three switch paths (~183 steps each) exceed the 500-step quantum
+    ; and whichever thread is dispatched third gets RETI'd straight into a
+    ; pending timer IRQ — 0 instructions, frozen EPC, forever (measured:
+    ; 683-step loop, the M12 UI freeze). Blocking removes this thread from
+    ; the runnable set entirely; [shell, desktop] rotate within the quantum
+    ; and the desktop thread finally makes progress. Main is never woken —
+    ; its job ends here ("the shell runs the system").
+    LDI R1, 7                        ; GETTID
     TRAP 0
-    JMP m6_park
+    ADD R2, R1, R0                   ; self
+    LDI R1, 4                        ; THREAD_CONTROL
+    LDI R3, 0                        ; BLOCK (no wake pending: sleeps forever)
+    TRAP 0
+m6_park2:                            ; only reachable if the block returned
+    LDI R1, 1                        ; YIELD (defensive fallback)
+    TRAP 0
+    JMP m6_park2
 m6_off:
     const R1, POWER
     LDI R2, 1

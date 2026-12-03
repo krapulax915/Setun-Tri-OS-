@@ -2,6 +2,58 @@
 
 All notable changes per milestone. Format: `M<n>: summary` (see GLM_MASTER_PROMPT rule 7).
 
+## M12-fix — 2026-12-02/03 — UI-mode boot freeze resolved; compose actually paints now (D-056/D-057)
+- Root cause chain (all measured, see D-056/D-057):
+  1. Desktop thread was realtime (+1) and wm_main never blocks — D-034
+     starvation froze the boot after the ready banner. Fix: class 0 (NORMAL).
+  2. main as a third instant-yield thread made the 3-thread scheduler round
+     (~549 steps) exceed the 500-step quantum: the third-dispatched thread was
+     RETI'd straight into a pending timer IRQ, 0 instructions, frozen forever
+     (the 683-step loop). Fix: m6_park BLOCKS main (THREAD_CONTROL BLOCK,
+     never woken) instead of yielding; [shell, desktop] rotate cleanly.
+     Per-dispatch timer re-arm in ss_restore measured AGAIN and rejected
+     (both variants break the M4 demo); QUANTUM stays 500.
+  3. `sg_yield` (GETCHAR-empty) never wrote the syscall result slot — the
+     shell read back its own syscall number 18 as a keystroke and echoed
+     \x12 once per ~683 steps. Fix: write 0 to frame+21 before yielding.
+  4. `wc_pass` did `const R3, NTW`, clobbering R3 = pass — the focus check
+     compared focus against the NTW base address and skipped every window
+     (5312 passes that only cleared the FB, zero window writes). Fix: NTW
+     base via R6, R3 preserved.
+  5. `fb_fill_rect` row advance drifted right by w each row — the clear
+     (w=320) skipped every other row AND overflowed past FB_END into WBUF0
+     and ~28 KB beyond (63679 stray stores). Fix: undo the +w before adding
+     FB_ROW.
+  6. Link-register discipline: wm_compose/wm_init make nested calls but
+     never saved R7 — `ret` re-entered the compose instead of returning;
+     the desktop spun in wc_pass forever (WM_I unbounded) while every timer
+     trap parked its frame on the WM static park slots (R8 was rewired to
+     WM_W = EPT+396), corrupting WM_DRAG/WM_CHG. Fix: push R7/pop R7 in
+     wm_compose and wm_init; the R8=WM_W rewire deleted (fb_blit parks its
+     width on the real stack; WM_W slot now unused).
+  7. `wc_passdone` never reset WM_I for pass 1 — the focused window never
+     painted. Fix: WM_I = 0 at the pass flip.
+  8. Click-to-focus never stuck: `wp_hit` only wrote the WM_FOCUS variable,
+     but the compose selects windows by `foc == pass` read from the NTW
+     slots (+9) — nothing synced the two, so the desktop repainted the OLD
+     focus forever and the slot flag (NTW + slot*15 + 9) never followed the
+     click (probed: WM_FOCUS=1 while NTW+24 stayed 0 for 2M steps). Fix:
+     wm_compose syncs the NTW focus words from WM_FOCUS at entry
+     (foc[i] = (i == focus)).
+  9. Drag-y was dead: in `wp_hit`, after `const R2, WM_DWX` the slot base in
+     R2 was destroyed, so `LEA R6, R2, 3` pointed at the DWY slot itself
+     (EPT+366) and `LDW/STW` copied its own stale value back — DWY stayed 0
+     and every drag applied only (my - DMY) to y (measured: DWY=0 after the
+     click, drag moved ntw0 to (38, 30) instead of (38, 54); x was correct).
+     Fix: recompute the slot base (MULI/const/ADD) before reading y.
+- Result (headless-probed UI boot): compose lands at ~60.3M steps, fb_nz 9228
+  (all three windows: title bars, lit rows, focused solid bar, contents),
+  WM_I/WM_PASS stable, WM_DRAG/WM_CHG clean, trap frames on the real stack.
+- `lib/trilib.asm` `const` macro parentheses restored (dropping them breaks
+  macro substitution — full 18-trit constant emitted as a 10-trit immediate);
+  `tools/tvm/ui.py` duplicated dead mouse branches removed; `tests/test_m12.py`
+  compose budget 12M -> 50M steps and live-session boot (stdin_text=None).
+
 ## M12 — 2026-11-28 — Mouse device + window-manager basics (D-054)
 - `tools/tvm/devices.py`: Mouse device (MX/MY/MB MMIO registers at +150..156,
   UI_PRESENT flag at +159, IRQ_MOUSE = 16) — the host graphical UI writes it,

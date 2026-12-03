@@ -3,7 +3,7 @@
 ;   fb_fill_rect(R1=base, R2=x, R3=y, R4=w, R5=h, R6=color)
 ;       clobbers R1..R3, R5; preserves R4, R6, R7, R8
 ;   fb_blit(R1=src, R2=dstbase, R3=x, R4=y, R5=w, R6=h)
-;       clobbers R1..R4, R6; preserves R5, R7, R8 (w parked at [R8])
+;       clobbers R1..R4, R6; preserves R5, R7, R8 (w parked on the stack)
 
 fb_fill_rect:
     MULI R3, R3, FB_ROW
@@ -20,6 +20,12 @@ fbr_col:
     BRZ R3, fbr_rowdone
     JMP fbr_col
 fbr_rowdone:
+    SUB R1, R1, R4      ; undo the inner loop's +w (R1 = row_start + w);
+                        ; the old code only added FB_ROW, so each row
+                        ; drifted right by w — the full-screen clear
+                        ; (w == 320) skipped every other row AND ran
+                        ; rows 100..199 past FB_END, trashing WBUF0
+                        ; and ~28 KB beyond it (measured).
     ADDI R1, R1, FB_ROW
     ADDI R2, R2, -1
     CMPI3 R3, R2, 0
@@ -69,6 +75,36 @@ wm_compose:
     ; with mode=1 (kernel), irq=-1 -> -2. Re-enabled at wc_done.
     LDI R1, -2
     CSRW PSW, R1
+    ; Save the caller's return address: this function makes nested calls
+    ; (fb_fill_rect / fb_blit) and every JAL overwrites R7. Without this,
+    ; wc_done's `ret` jumped back INTO the compose (the last nested call
+    ; site) instead of returning to wm_init — the desktop thread spun in
+    ; wc_pass forever (WM_I ran away unbounded, every timer trap parked a
+    ; frame on the WM static park slots at EPT+372..396, corrupting
+    ; WM_DRAG/WM_CHG). Measured, then fixed.
+    push R7
+    ; Sync WM_FOCUS into the NTW focus words. The compose selects windows
+    ; by `foc == pass` read from the slots (+9), so a click that only
+    ; flips the WM_FOCUS variable repainted the OLD focus forever — the
+    ; desktop never showed the new focused window and the slot flag
+    ; (NTW + slot*15 + 9) never followed the click. foc[i] = (i == focus).
+    const R1, WM_FOCUS
+    LDW R2, R1                       ; R2 = focused slot 0..3
+    LDI R3, 0                        ; i
+wm_sync:
+    MULI R4, R3, 15
+    const R5, NTW
+    ADD R4, R5, R4
+    LEA R4, R4, 9
+    CMP3 R5, R3, R2                  ; i - focus
+    LDI R6, 0
+    BRNZ R5, wm_sync_st
+    LDI R6, 1
+wm_sync_st:
+    STW R4, R6
+    ADDI R3, R3, 1
+    CMPI3 R5, R3, 4
+    BRN R5, wm_sync
     const R1, FB_RAM
     LDI R2, 0
     LDI R3, 0
@@ -82,11 +118,13 @@ wm_compose:
     STW R1, R2
     const R1, WM_I
     STW R1, R2
-    ; Park blit width
-    const R1, WM_W
-    LDI R2, WIN_W
-    STW R1, R2
-    const R8, WM_W
+    ; Park blit width: NOT needed any more — fb_blit parks w via push/pop
+    ; on the caller's (real) stack. The old scheme rewired R8 = WM_W (a
+    ; static address) for the whole compose, so every timer trap during
+    ; the wm_loop/compose phases parked the thread's trap frame on top of
+    ; the WM static variables (WM_DRAG/WM_CHG/WM_W at EPT+390..396) — the
+    ; saved register values appeared as garbage WM state. Keep R8 = the
+    ; thread's real stack pointer throughout.
 wc_pass:
     ; Reload pass and i from memory every iteration
     const R1, WM_PASS
@@ -96,15 +134,20 @@ wc_pass:
     CMPI3 R5, R1, 4
     BRZP R5, wc_passdone
     MULI R2, R1, 15
-    const R3, NTW
-    ADD R2, R3, R2
+    const R6, NTW
+    ADD R2, R6, R2      ; slot base = NTW + i*15. R3 keeps holding `pass`:
+                        ; the old code did `const R3, NTW` here, clobbering
+                        ; pass, so the focus check below compared focus
+                        ; against the NTW base ADDRESS (never equal) and
+                        ; every window was skipped — compose ran 5000+
+                        ; passes that only cleared the FB (measured).
     LEA R6, R2, 6
     LDW R6, R6
     CMPI3 R5, R6, 0
     BRZ R5, wc_next
     LEA R6, R2, 9
     LDW R6, R6
-    CMP3 R5, R6, R3
+    CMP3 R5, R6, R3     ; foc == pass? (R3 = pass, preserved)
     BRNZ R5, wc_next
     LDW R4, R2
     LEA R5, R2, 3
@@ -203,11 +246,15 @@ wc_passdone:
     const R1, WM_PASS
     LDI R2, 1
     STW R1, R2
-    JMP wc_pass
+    const R1, WM_I                  ; reset the window index for pass 1 —
+    LDI R2, 0                       ; without this the pass-1 loop re-enters
+    STW R1, R2                      ; wc_pass with i still 4 and exits at
+    JMP wc_pass                     ; once: the focused window never painted.
 wc_done:
     ; re-enable IRQs: mode=1, irq=+1 -> PSW = 1 + 3*1 = 4
     LDI R1, 4
     CSRW PSW, R1
+    pop R7              ; restore the caller's return address (see entry)
     ret
 
 wm_paint_demo:                       ; 3 demo contents: halves / vertical / diagonal
@@ -284,6 +331,10 @@ wpd2_st:
     ret
 
 wm_init:                             ; 3 demo windows: (8, 24) (120, 70) (210, 120)
+    push R7              ; wm_init makes nested calls (wm_paint_demo,
+                         ; wm_compose) — same link-register discipline as
+                         ; wm_compose: without this, `ret` re-entered the
+                         ; init body instead of returning to wm_main.
     const R2, NTW
     LDI R1, 8
     STW R2, R1
@@ -349,6 +400,7 @@ wm_init:                             ; 3 demo windows: (8, 24) (120, 70) (210, 1
     STW R2, R1
     call wm_paint_demo
     call wm_compose
+    pop R7
     ret
 
 wm_main:
@@ -406,8 +458,12 @@ wmpress:                             ; hit-test slots 3..0, focus first hit
     LDI R5, 3
 wp_test:
     MULI R2, R5, 15
-    const R3, NTW
-    ADD R2, R3, R2
+    const R6, NTW
+    ADD R2, R6, R2       ; slot base via R6: R3 holds my and MUST survive —
+                         ; the old `const R3, NTW` clobbered it, so the
+                         ; vertical hit-test compared my against the NTW
+                         ; base address and every click missed (focus and
+                         ; drag never fired).
     LEA R6, R2, 6
     LDW R6, R6                       ; visible
     CMPI3 R7, R6, 0
@@ -420,7 +476,7 @@ wp_test:
     ADDI R6, R6, WIN_W
     CMP3 R7, R1, R6                  ; mx - (x + 96)
     BRZP R7, wp_next
-    CMP3 R7, R3, R2                  ; my - y
+    CMP3 R7, R3, R2                  ; my - y (R3 = my, preserved)
     BRN R7, wp_next
     ADDI R2, R2, WIN_H
     CMP3 R7, R3, R2                  ; my - (y + 56)
@@ -444,6 +500,14 @@ wp_hit:
     LDW R6, R2                       ; window x
     const R2, WM_DWX
     STW R2, R6
+    ; R2 no longer holds the slot base (const rewired it to WM_DWX) —
+    ; recompute it, or `LEA R6, R2, 3` read the DWY slot itself (EPT+366)
+    ; and stored its own stale value back: DWY stayed 0, so every drag
+    ; applied only the (my - DMY) delta to the window's y (measured:
+    ; DWY=0 after the click, ntw0 y moved to 30 instead of 54).
+    MULI R2, R5, 15
+    const R6, NTW
+    ADD R2, R6, R2
     LEA R6, R2, 3
     LDW R6, R6                       ; window y
     const R2, WM_DWY

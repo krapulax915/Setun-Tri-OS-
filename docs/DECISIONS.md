@@ -648,3 +648,96 @@ they sat inside the FBWORK syscall-arg area (+369..387), so syscall 23 would
 have clobbered the window manager. (4) fb syscalls renumbered 19/20 -> 23/24:
 19/20 are the M8 EXEC/PS ABI (the shell's exec command issues TRAP 19); the
 M12 draft had shadowed it, leaving the 19->sys_exec dispatch dead.
+
+## D-056 — 2026-12-02 — UI-mode boot freeze: wm_main at realtime class starves the system; QUANTUM is NOT the cause
+**Choice:** the desktop thread is created with class 0 (NORMAL), not realtime
+(+1). `wm_main` never blocks — it polls the mouse MMIO and recomposes whenever
+WM_CHG says so — and a RUNNABLE realtime thread starves every lower class by
+design (D-034). At realtime the UI boot froze right after the ready banner:
+main could never execute the M8 staging phase (`m8: hello program staged`
+never printed), the shell never started, the desktop thread sat in `wc_pass`
+at state=1 forever while tid 1 sat READY in the class-0 queue. The same boot
+with class 0 reaches the shell and a clean power-off (`halt` consumed at
+~57.1M steps, identical to headless).
+**Why:** the earlier D-055 note blamed a timer-expiry/RETI pairing and proposed
+QUANTUM=5000. Disproven this session: QUANTUM=5000 does not fix the UI freeze
+(it reproduces byte-identically) and BREAKS the M4 scheduler demo mid-p2 on a
+headless boot — QUANTUM stays 500. The frozen-loop observation was real but
+the mechanism was class starvation, not timer alignment: the desktop loop
+register state was "frozen" because it was rescheduled every quantum and the
+stalled system had nothing else to run. Lesson: any scheduler-constant change
+must run the FULL suite (the M4 demo is a canary), and a continuously-runnable
+poller must never sit in the realtime class.
+also fixed en route: (a) `lib/trilib.asm` `const` macro — the committed
+parenthesized form `(%v) / 59049` is LOAD-BEARING; dropping the parens breaks
+the assembler's macro substitution and emits the full 18-trit constant as a
+10-trit immediate (`immediate out of 10-trit range`). (b) `wm_compose` runs
+with IRQs disabled (PSW -2, restored to 4 at wc_done): a timer preemption
+mid-frame left the framebuffer half-painted. (c) cause=11 (UART) joins
+cause=12 on the silent-resume path of the trap handler (polling GETCHAR makes
+UART IRQs routine noise). (d) `tools/tvm/ui.py` handle_events had duplicated
+dead mouse branches after the M12 edit — removed.
+
+## D-057 — 2026-12-03 — The compose never painted: four bugs in the M12 WM, found by write-watch instrumentation
+**Choice:** keep the m6_park self-block (main BLOCKs, not yields — see D-056
+update in CHANGELOG M12-fix) and fix four `kernel/wm.asm` bugs. All four were
+isolated by wrapping the VM's `write_word`/`write_tryte` in a host-side probe
+and attributing every FB-region and EPT-region write to the executing PC:
+1. **`wc_pass` clobbered `pass` with `const R3, NTW`** — R3 held the pass
+   number; the focus check then compared focus against the NTW base ADDRESS
+   (never equal) and every window was skipped. Measured: 5312 compose passes
+   that only cleared the FB, zero title-bar/blit writes. Fix: use R6 as the
+   NTW base register, preserve R3.
+2. **`fb_fill_rect` row advance drifted right by w** — the inner loop leaves
+   R1 at row_start + w; the old `ADDI R1, R1, FB_ROW` made each row start w
+   trytes late. For the full-screen clear (w == 320 == FB_ROW) that skips
+   every other row AND runs rows 100..199 past FB_END, trashing WBUF0 and
+   ~28 KB beyond it (measured: 32000 in-FB + 32000 out-of-FB stores, addr max
+   1162859). Fix: `SUB R1, R1, R4` before the FB_ROW add.
+3. **Link-register discipline: `wm_compose`/`wm_init` make nested `call`s but
+   never saved R7** — every JAL overwrites R7, so `wc_done`'s `ret` (JR R7)
+   jumped back INTO the compose (the last nested call site) instead of
+   returning to wm_init. The desktop thread spun in wc_pass forever: WM_I
+   grew unbounded (11089+ and climbing), WM_PASS stuck at 1, and — because
+   the old compose rewired R8 = WM_W (EPT+396) — every timer trap parked the
+   thread's trap frame ON TOP of the WM statics (EPT+372..396): the frame's
+   R1/R2 slots appeared as WM_CHG=4 and WM_DRAG=1031589 garbage. Fix:
+   `push R7` at entry / `pop R7` before `ret` in both wm_compose and
+   wm_init, and DELETE the `const R8, WM_W` rewire — fb_blit parks its width
+   via push/pop on the caller's real stack (it always could; the park slot
+   was pure cargo cult).
+4. **`wc_passdone` never reset WM_I for pass 1** — after pass 0 the index
+   stayed 4, so the pass-1 loop re-entered wc_pass and exited immediately:
+   the FOCUSED window never painted. Fix: `WM_I = 0` at the pass flip.
+5. **Click-to-focus never stuck (found after the initial 4):** `wp_hit`
+   wrote only the WM_FOCUS variable, but the compose selects windows by
+   `foc == pass` read from the NTW slots (+9) — nothing synced the two, so
+   the compose repainted the OLD focus forever and NTW + slot*15 + 9 never
+   followed the click (probed with real assembler symbol addresses: WM_FOCUS
+   flipped to 1 and wp_hit executed, while NTW+24 stayed 0 for 2M steps —
+   an earlier "wmpress never executes" reading was a probe artifact: my
+   hand-rolled pc→label mapping was wrong; `triasm.Assembler.symbols` is
+   tryte-addressed and matches cpu.pc directly). Fix: wm_compose syncs the
+   NTW focus words from WM_FOCUS at entry (foc[i] = (i == focus), 4-slot
+   loop before the clear).
+6. **Drag-y was dead (same probe, second scenario):** in `wp_hit`, after
+   `const R2, WM_DWX` the slot base in R2 was destroyed, so `LEA R6, R2, 3`
+   pointed at the DWY slot itself (EPT+366) and the LDW/STW pair copied the
+   slot's own stale value back — DWY stayed 0 after every click, so wmdrag
+   computed ny = 0 + (my - DMY): the drag moved the window to (38, 30)
+   instead of (38, 54) (x was correct because DWX was loaded BEFORE the
+   const rewired R2). Fix: recompute the slot base before reading y.
+**Why:** the kernel-side evidence chain (trap-frame dumps of TCB[5] showing
+T_SP inside the EPT static area, R7=25134 = a return address into wc_next at
+pc=25194 = wm_paint_demo) was only conclusive once every write into
+EPT+366..400 was attributed to a PC — the trap-entry push sequence
+(trap_handler+3..) turned out to BE the writer. Lesson: with a
+single-register-file VM, "corrupt state" questions are answered fastest by
+watching memory writes with PC attribution, not by more static reading.
+Also: main now parks by BLOCKING (THREAD_CONTROL BLOCK, never woken) instead
+of yielding — with three runnable threads of which two yield instantly, the
+three switch paths (~183 steps each) exceeded the 500-step quantum and
+whichever thread was dispatched third got RETI'd straight into a pending
+timer IRQ (the original 683-step zero-instruction freeze). Per-dispatch timer
+re-arm in ss_restore was measured again and rejected: both variants break the
+M4 scheduler demo (unconditional stalls mid-p2, crossed-only hangs after 'P').

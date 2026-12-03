@@ -62,7 +62,11 @@ def run_until(m, cond, max_steps=20_000_000, check_every=10_000):
 
 class TestWindowManager(unittest.TestCase):
     def boot_composed(self):
-        m = boot_m12()
+        # stdin_text=None: the UI tests need a LIVE session. With the D-056
+        # fix the shell actually runs now (the realtime WM no longer starves
+        # it), so a fed "halt\n" would power the machine off ~200k steps
+        # after ready — before the first compose lands.
+        m = boot_m12(stdin_text=None)
         # the desktop thread starts at ready-time — wait for the ready marker,
         # then for its first compose to land (clear + 3 windows; the scheduler
         # round shares the CPU, so wait on the framebuffer, not a step budget)
@@ -88,7 +92,9 @@ class TestWindowManager(unittest.TestCase):
         self.assertEqual(fb.get_pixel(160, 50), 0)
         # window table state
         nt = m.cpu.mem
-        self.assertEqual(nt.read_word(NTW + 9), 1)    # slot 2 focused at boot
+        self.assertEqual(nt.read_word(NTW + 30 + 9), 1)  # slot 2 focused at boot
+        self.assertEqual(nt.read_word(NTW + 9), 0)       # slots 0/1 unfocused
+        self.assertEqual(nt.read_word(NTW + 15 + 9), 0)
 
     def test_click_moves_focus(self):
         m = self.boot_composed()
